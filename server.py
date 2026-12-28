@@ -646,9 +646,9 @@ class RenderAuthAndHealthMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
-# Streamable HTTP 是远程 MCP 推荐传输；0.0.0.0 用于 Render 反向代理部署。
+# Streamable HTTP ASGI 应用由 MCP SDK 创建；监听地址由 Uvicorn 配置。
 # Render TLS 由平台终止，MCP_AUTH_TOKEN 在 ASGI 边界处校验。
-_http_app = mcp.streamable_http_app(host="0.0.0.0")
+_http_app = mcp.streamable_http_app()
 app = RenderAuthAndHealthMiddleware(_http_app)
 
 

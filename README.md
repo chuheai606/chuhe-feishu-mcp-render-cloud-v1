@@ -1,6 +1,6 @@
 # 楚鹤飞书知识库 MCP — Render 云端部署版
 
-本包基于用户提供的 V2 源码制作，保留原有 9 个 Wiki / Docx 工具和飞书 API 客户端逻辑，增加 Render Streamable HTTP 入口。
+本包基于用户提供的 V2 源码制作，保留原有 9 个 Wiki / Docx 工具和飞书 API 客户端逻辑，增加 Render Streamable HTTP 入口。V1.1 已修复 `streamable_http_app(host=...)` 与 MCP SDK 方法签名不兼容的问题。
 
 ## 两种运行方式
 
@@ -38,6 +38,12 @@
 3. Render Free 实例可能休眠、冷启动，适合验证与低频使用，不应视为无休眠生产服务。
 4. 本包完成静态语法检查不代表已在 Render、飞书或 ChatGPT 端完成端到端验证。部署后还需验证健康检查、无令牌拒绝、有令牌列出工具、飞书读写权限。
 5. MCP HTTP 使用官方 Python SDK 的 Streamable HTTP ASGI app；若后续锁定具体 SDK 版本，应在 Render 构建日志中确认依赖解析成功。
+
+## 版本修复说明
+
+当前 MCP SDK 的 `FastMCP.streamable_http_app()` 方法签名为 ` (self) -> Starlette`，因此应用创建时不传 `host`。`0.0.0.0` 和 `$PORT` 由 Uvicorn 启动命令设置。
+
+详见 `CHANGELOG.md`。
 
 ## 本地快速检查
 
