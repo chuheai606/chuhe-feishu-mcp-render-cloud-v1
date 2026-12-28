@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: chuhe-feishu-mcp
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: FEISHU_APP_ID
+        sync: false
+      - key: FEISHU_APP_SECRET
+        sync: false
+      - key: FEISHU_SPACE_ID
+        sync: false
+      - key: MCP_AUTH_TOKEN
+        sync: false
