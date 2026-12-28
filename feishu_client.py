@@ -9,7 +9,7 @@ from config import APP_ID, get_app_secret
 
 BASE_URL = "https://open.feishu.cn/open-apis"
 RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
-INVALID_TOKEN_CODES = {99991663, 99991668}
+INVALID_TOKEN_CODES = {99991661, 99991663, 99991668}
 
 
 class FeishuClient:
@@ -81,13 +81,22 @@ class FeishuClient:
         path: str,
         params: Optional[dict] = None,
         json: Optional[dict] = None,
-    ) -> dict:
-        """调用飞书 API。对 HTTP 429/5xx 指数退避；Token 失效时刷新一次。"""
+    ) -> Any:
+        """
+        调用飞书 API，返回响应体的 data 字段（原样返回，不做包裹改写）。
+
+        语义约定：
+        - HTTP 429/5xx、网络异常：指数退避重试，最多 max_retries 次；
+        - 401 或 token 失效码：清缓存并重取 token 重试一次，**不占用** max_retries 配额；
+        - 响应缺少 code 字段、缺少 data、data 为 null：直接抛错，绝不静默降级；
+        - HTTP 4xx 或 code != 0：抛出带 code / msg / request_id 的 RuntimeError。
+        """
         url = f"{BASE_URL}{path}"
         token_refreshed = False
-        last_error = None
+        attempt = 0
+        last_error: Optional[BaseException] = None
 
-        for attempt in range(self.max_retries + 1):
+        while attempt <= self.max_retries:
             token = self.get_tenant_access_token()
             try:
                 response = self.session.request(
@@ -106,6 +115,7 @@ class FeishuClient:
                 if attempt >= self.max_retries:
                     raise RuntimeError(f"请求飞书 API 网络失败：{exc}") from exc
                 time.sleep(min(8.0, 0.5 * (2 ** attempt)))
+                attempt += 1
                 continue
 
             try:
@@ -115,14 +125,11 @@ class FeishuClient:
 
             api_code = payload.get("code") if isinstance(payload, dict) else None
 
-            if response.status_code == 401 and not token_refreshed:
+            # Token 失效：刷新后重试，且不消耗业务重试次数
+            if (response.status_code == 401 or api_code in INVALID_TOKEN_CODES) and not token_refreshed:
                 self._clear_token()
                 token_refreshed = True
-                continue
-
-            if api_code in INVALID_TOKEN_CODES and not token_refreshed:
-                self._clear_token()
-                token_refreshed = True
+                last_error = self._response_error(response, payload)
                 continue
 
             if response.status_code in RETRYABLE_HTTP_STATUS:
@@ -135,6 +142,7 @@ class FeishuClient:
                 except ValueError:
                     delay = 0.5 * (2 ** attempt)
                 time.sleep(min(12.0, max(0.2, delay)))
+                attempt += 1
                 continue
 
             if response.status_code >= 400:
@@ -145,11 +153,28 @@ class FeishuClient:
                     f"飞书 API 返回非 JSON 响应：HTTP {response.status_code}"
                 )
 
-            if payload.get("code", 0) != 0:
+            if "code" not in payload:
+                raise RuntimeError(
+                    f"飞书 API 响应缺少 code 字段：HTTP {response.status_code}，"
+                    f"body={response.text[:500]}"
+                )
+
+            if payload.get("code") != 0:
                 raise self._response_error(response, payload)
 
-            data = payload.get("data", payload)
-            return data if isinstance(data, dict) else {"result": data}
+            if "data" not in payload:
+                raise RuntimeError(
+                    f"飞书 API 响应缺少 data 字段：code=0，"
+                    f"body={response.text[:500]}"
+                )
+
+            data = payload["data"]
+            if data is None:
+                raise RuntimeError(
+                    f"飞书 API 返回 data 为 null，无法继续："
+                    f"HTTP {response.status_code}，body={response.text[:500]}"
+                )
+            return data
 
         raise RuntimeError(f"飞书 API 请求失败：{last_error}")
 

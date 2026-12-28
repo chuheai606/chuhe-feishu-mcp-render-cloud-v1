@@ -39,11 +39,59 @@ DOCX_CREATE_BATCH_SIZE = 50
 DOCX_EDIT_INTERVAL_SECONDS = 0.36
 
 
-def _unwrap_data(result: Any) -> dict:
-    if not isinstance(result, dict):
-        return {}
-    data = result.get("data")
-    return data if isinstance(data, dict) else result
+def _expect_dict(value: Any, context: str = "飞书返回") -> dict:
+    """
+    严格校验飞书返回值：必须是 dict，否则立即抛错。
+
+    这里刻意不做任何静默降级（旧实现会把 None / list 变成 {}），
+    避免接口字段变更或返回空 data 时，上层拿到"看起来成功但全空"的结果。
+    """
+    if not isinstance(value, dict):
+        raise RuntimeError(
+            f"{context}结构异常：期望 dict，实际为 {type(value).__name__}；"
+            f"原始值={str(value)[:300]}"
+        )
+    return value
+
+
+def _require_field(payload: dict, field: str, context: str) -> Any:
+    """要求字段必须存在，避免关键字段缺失时静默返回 None。"""
+    if field not in payload:
+        raise RuntimeError(
+            f"{context}缺少必需字段 {field}；实际字段={list(payload.keys())[:20]}"
+        )
+    return payload[field]
+
+
+WIKI_NODE_TOKEN_PREFIXES = ("wik", "wikcn")
+
+
+def _normalize_document_id(document_id: str) -> tuple[str, str]:
+    """
+    归一化文档 ID，并返回 (token, warning)。
+
+    - 支持直接粘贴文档 URL，自动取出末尾 ID；
+    - 实测飞书的 docx 读取接口对 wiki node_token 也能返回内容（内部做了别名解析），
+      因此这里不阻断，只给一条提示：只有传 obj_token 时返回的 url 才是标准 docx 链接。
+    """
+    raw = _validate_text(document_id, "document_id", 2048).strip()
+    if not raw:
+        raise ValueError("document_id 不能为空。")
+
+    token = re.split(r"[?#]", raw)[0].rstrip("/")
+    if "/" in token:
+        token = token.rsplit("/", 1)[-1]
+    if not token:
+        raise ValueError(f"document_id 无法解析出有效 ID：{raw}")
+
+    warning = ""
+    if token.startswith(WIKI_NODE_TOKEN_PREFIXES):
+        warning = (
+            "document_id 疑似 wiki 的 node_token。飞书读取接口可以接受它，"
+            "但返回的 url 只有传 docx obj_token 时才是标准文档链接；"
+            "如需正确链接，请先用 list_wiki_nodes 取该节点的 obj_token。"
+        )
+    return token, warning
 
 
 def _validate_text(value: str, field_name: str, max_length: int = 1_000_000) -> str:
@@ -70,7 +118,7 @@ def _list_children(
         if page_token:
             params["page_token"] = page_token
 
-        data = _unwrap_data(
+        data = _expect_dict(
             feishu.request(
                 "GET",
                 f"/wiki/v2/spaces/{space_id}/nodes",
@@ -96,7 +144,7 @@ def _create_docx_node(space_id: str, parent_node_token: str, title: str) -> dict
         "node_type": "origin",
         "title": title,
     }
-    return _unwrap_data(
+    return _expect_dict(
         feishu.request(
             "POST",
             f"/wiki/v2/spaces/{space_id}/nodes",
@@ -179,7 +227,7 @@ def _create_docx_blocks(document_id: str, content: str) -> dict:
 
     for offset in range(0, len(blocks), DOCX_CREATE_BATCH_SIZE):
         batch = blocks[offset:offset + DOCX_CREATE_BATCH_SIZE]
-        result = _unwrap_data(
+        result = _expect_dict(
             feishu.request(
                 "POST",
                 f"/docx/v1/documents/{document_id}/blocks/{document_id}/children",
@@ -207,7 +255,7 @@ def _get_root_children(document_id: str) -> list[dict]:
         }
         if page_token:
             params["page_token"] = page_token
-        data = _unwrap_data(
+        data = _expect_dict(
             feishu.request(
                 "GET",
                 f"/docx/v1/documents/{document_id}/blocks/{document_id}/children",
@@ -236,7 +284,7 @@ def _get_all_docx_blocks(document_id: str) -> list[dict]:
         }
         if page_token:
             params["page_token"] = page_token
-        data = _unwrap_data(
+        data = _expect_dict(
             feishu.request(
                 "GET",
                 f"/docx/v1/documents/{document_id}/blocks",
@@ -257,7 +305,7 @@ def _get_all_docx_blocks(document_id: str) -> list[dict]:
 def _delete_root_children(document_id: str, count: int) -> dict:
     if count <= 0:
         return {"deleted_count": 0}
-    result = _unwrap_data(
+    result = _expect_dict(
         feishu.request(
             "DELETE",
             f"/docx/v1/documents/{document_id}/blocks/{document_id}/children/batch_delete",
@@ -443,7 +491,7 @@ def create_wiki_document(
             "url": existing.get("url"),
         }
 
-    created = _unwrap_data(
+    created = _expect_dict(
         feishu.request(
             "POST",
             "/docx/v1/documents",
@@ -460,7 +508,7 @@ def create_wiki_document(
     }
 
     try:
-        mounted = _unwrap_data(
+        mounted = _expect_dict(
             feishu.request(
                 "POST",
                 f"/wiki/v2/spaces/{space_id}/nodes/move_docs_to_wiki",
@@ -497,28 +545,71 @@ def create_wiki_document(
 @mcp.tool()
 def get_wiki_document(
     document_id: str,
-    include_blocks: bool = True,
+    include_blocks: bool = False,
+    max_blocks: int = 200,
 ) -> dict:
-    """读取新版 Docx 文档元数据、纯文本内容；可选返回完整 Block 列表。"""
-    clean_id = _validate_text(document_id, "document_id", 256).strip()
-    if not clean_id:
-        raise ValueError("document_id 不能为空。")
+    """
+    读取新版 Docx 文档元数据与纯文本内容；可选返回 Block 列表。
 
-    metadata = _unwrap_data(
-        feishu.request("GET", f"/docx/v1/documents/{clean_id}")
+    参数说明：
+    - document_id：docx 的 obj_token（推荐，返回的 url 才是标准文档链接），
+      或 wiki 的 node_token（可读，但 url 可能不是标准 docx 链接，此时返回体带 warning）。
+      也可以直接粘贴文档 URL，会自动提取末尾 ID。
+    - include_blocks：默认 False。开启后返回 Block 列表，最多 max_blocks 条，避免长文档撑爆上下文。
+    - max_blocks：Block 返回上限，1–2000，默认 200。
+    """
+    clean_id, id_warning = _normalize_document_id(document_id)
+
+    try:
+        metadata_raw = feishu.request("GET", f"/docx/v1/documents/{clean_id}")
+    except RuntimeError as exc:
+        # 飞书对非法 ID 只回 field validation failed，这里补上可操作的提示
+        if "99992402" in str(exc) or "field validation" in str(exc):
+            raise RuntimeError(
+                f"读取文档失败，document_id={clean_id} 未通过飞书校验。"
+                "请确认它是 docx 的 obj_token 或 wiki 的 node_token（可从 list_wiki_nodes 获取），"
+                f"不要传标题类文本。原始错误：{exc}"
+            ) from exc
+        raise
+
+    metadata = _expect_dict(metadata_raw, "文档元数据")
+    document_meta = _require_field(metadata, "document", "文档元数据")
+    if not isinstance(document_meta, dict):
+        raise RuntimeError(
+            f"文档元数据字段 document 类型异常：{type(document_meta).__name__}；"
+            f"原始值={str(document_meta)[:300]}"
+        )
+
+    raw_content = _expect_dict(
+        feishu.request("GET", f"/docx/v1/documents/{clean_id}/raw_content"),
+        "文档纯文本",
     )
-    raw_content = _unwrap_data(
-        feishu.request("GET", f"/docx/v1/documents/{clean_id}/raw_content")
-    )
+    content = _require_field(raw_content, "content", "文档纯文本")
+    if not isinstance(content, str):
+        raise RuntimeError(
+            f"文档纯文本字段 content 类型异常：{type(content).__name__}"
+        )
+
     result = {
         "document_id": clean_id,
-        "metadata": metadata.get("document", metadata),
-        "content": raw_content.get("content", raw_content.get("raw_content")),
+        "title": document_meta.get("title"),
+        "revision_id": document_meta.get("revision_id"),
+        "metadata": document_meta,
+        "content": content,
+        "content_length": len(content),
         "url": _wiki_doc_url(clean_id),
     }
+    if id_warning:
+        result["warning"] = id_warning
+
     if include_blocks:
-        result["blocks"] = _get_all_docx_blocks(clean_id)
+        safe_limit = min(max(int(max_blocks), 1), 2000)
+        blocks = _get_all_docx_blocks(clean_id)
+        result["blocks_total"] = len(blocks)
+        result["blocks_truncated"] = len(blocks) > safe_limit
+        result["blocks"] = blocks[:safe_limit]
     return result
+
 
 
 @mcp.tool()
@@ -558,7 +649,7 @@ def update_wiki_document(
     clean_title = str(new_title).strip()
     if clean_title:
         _validate_text(clean_title, "new_title", 800)
-        title_result = _unwrap_data(
+        title_result = _expect_dict(
             feishu.request(
                 "PATCH",
                 f"/docx/v1/documents/{clean_id}/blocks/{clean_id}",
